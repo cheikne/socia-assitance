@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+deploy/backups/
+*.log
+.DS_Store
+.idea
+.vscode/
+data/
+
+# Report, presentations and notes are kept out of this repository
+docs/
+media_storage/

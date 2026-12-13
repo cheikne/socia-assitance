@@ -1,0 +1,113 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    # `image:` lets the deploy job `docker compose pull` the exact image the
+    # CI build stage already built and pushed, instead of rebuilding on the
+    # VPS. `build:` is kept so `docker compose up -d --build` still works
+    # for a local/manual deploy with no CI involved (see README) — falls
+    # back to a local `socia-back:latest` tag when CI_REGISTRY_IMAGE/
+    # IMAGE_TAG aren't set.
+    image: ${CI_REGISTRY_IMAGE:-socia-back}:${IMAGE_TAG:-latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      MEDIA_STORAGE_DIR: /app/media_storage
+    volumes:
+      # Draft media (see app/media/) — without this, uploads not yet
+      # published would be lost on every redeploy (container recreate).
+      - media_storage:/app/media_storage
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+
+  # Publishes scheduled posts when their time comes and, 48h after each
+  # post, reads its likes/comments so the posting-time model learns
+  # (app/scheduler/worker.py, app/post_timing/). Safe to run while the
+  # backend redeploys: each due post is claimed with a row lock.
+  scheduler:
+    image: ${CI_REGISTRY_IMAGE:-socia-back}:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "app.scheduler.worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      MEDIA_STORAGE_DIR: /app/media_storage
+    volumes:
+      # Scheduled photos/videos wait here until published.
+      - media_storage:/app/media_storage
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Live YouTube snapshot collector for the RL scheduling study
+  # (app/youtube/collector.py, docs/rl_spec.md §6). Same image as the
+  # backend; overrides the entrypoint because docker-entrypoint.sh always
+  # starts uvicorn. Its own container, so backend redeploys don't interrupt
+  # it, and `restart` brings it back after crashes and VPS reboots.
+  # One-off commands (discover/backfill/status/export) use `docker compose
+  # run --rm --entrypoint python backend -m app.youtube.collector <cmd>`.
+  collector:
+    image: ${CI_REGISTRY_IMAGE:-socia-back}:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "app.youtube.collector", "watch"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DEPLOY_DOMAIN: ${DEPLOY_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+  media_storage:
